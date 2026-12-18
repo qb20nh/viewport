@@ -195,7 +195,16 @@ function applyFlipImmediate(lens) {
     for (const l of affectedLenses) {
         l.flipX = -l.flipX;
         l.currentFlipX = l.flipX;
+        l.rotation = mirroredRotation(l.rotation);
+        l.currentRotation = l.rotation;
     }
+}
+
+// Rendering applies scale(flipX) then rotate(flipX * rotation). For a flip to
+// mirror the tile horizontally in screen space (instead of vertically when the
+// tile is rotated 90/270 degrees), the stored rotation must be negated too.
+function mirroredRotation(rotation) {
+    return (360 - rotation) % 360;
 }
 
 // Apply row slide by one position (without animation)
@@ -393,14 +402,15 @@ function flipLens(lens) {
     transformingLenses = affectedLenses.map(l => ({
         lens: l,
         startRotation: l.currentRotation,
-        targetRotation: l.rotation,
+        targetRotation: mirroredRotation(l.rotation),
         startFlipX: l.currentFlipX,
         targetFlipX: -l.currentFlipX
     }));
-    
+
     // Update target flip for all affected lenses (horizontal only)
     for (const l of affectedLenses) {
         l.flipX = -l.flipX;
+        l.rotation = mirroredRotation(l.rotation);
     }
     
     transformStartTime = performance.now();
@@ -431,6 +441,18 @@ function animateTransform() {
     
     // Interpolate all transforming lenses
     for (const transform of transformingLenses) {
+        if (transform.startFlipX !== transform.targetFlipX) {
+            // Flip: squash horizontally and swap to the mirrored rotation at
+            // the moment flipX changes sign, so the on-screen orientation
+            // stays continuous throughout the animation.
+            const flipX = transform.startFlipX + (transform.targetFlipX - transform.startFlipX) * eased;
+            transform.lens.currentFlipX = flipX;
+            transform.lens.currentRotation = flipX * transform.startFlipX >= 0
+                ? transform.startRotation
+                : transform.targetRotation;
+            continue;
+        }
+
         // Interpolate rotation
         let rotDiff = transform.targetRotation - transform.startRotation;
         // Normalize to shortest rotation path
@@ -463,7 +485,6 @@ function animateTransform() {
 document.addEventListener('pointerlockchange', () => {
     if (document.pointerLockElement === canvas) {
         isPointerLocked = true;
-        justLocked = true; // Prevent rotation on the initial click that locked
         borderIndicator.classList.add('locked');
         // Animate from current hover position to saved locked position
         targetX = cursorX;
@@ -472,7 +493,9 @@ document.addEventListener('pointerlockchange', () => {
         
     } else {
         isPointerLocked = false;
-        justLocked = false;
+        // Lock can be lost mid-drag (Esc, focus change) without a mouseup
+        endDrag();
+        justDragged = false;
         borderIndicator.classList.remove('locked');
         // Animate from locked position to current mouse position
         targetX = mouseX;
@@ -484,6 +507,12 @@ document.addEventListener('pointerlockchange', () => {
 // Handle mouse movement
 document.addEventListener('mousemove', (e) => {
     if (isPointerLocked) {
+        // A mouseup can be missed (e.g. released while focus/lock was elsewhere);
+        // never keep dragging once the left button is no longer held.
+        if (draggedLens && (e.buttons & 1) === 0) {
+            endDrag();
+        }
+
         // Handle lens dragging while pointer locked
         if (draggedLens) {
             // When dragging, always use movement deltas for grid logic.
@@ -577,7 +606,11 @@ document.addEventListener('mousemove', (e) => {
         mouseY = e.clientY - rect.top;
         
         // No dragging when not locked - just update cursor
-        if (!isAnimating) {
+        if (isAnimating) {
+            // Keep the unlock transition heading to the live mouse position
+            targetX = mouseX;
+            targetY = mouseY;
+        } else {
             cursorX = mouseX;
             cursorY = mouseY;
             draw();
@@ -611,9 +644,15 @@ canvas.addEventListener('mousedown', (e) => {
     if (isPointerLocked) {
         const clickX = cursorX;
         const clickY = cursorY;
-        
-        // Right click (button 2) = flip
+
+        finishSnapAnimation();
+
+        // Right click (button 2) = flip (ignored while a row/column is mid-drag)
         if (e.button === 2) {
+            if (draggedLens) {
+                e.preventDefault();
+                return;
+            }
             const lens = getDstShowingSrcAtPosition(clickX, clickY);
             if (lens) {
                 flipLens(lens);
@@ -674,9 +713,14 @@ canvas.addEventListener('mousedown', (e) => {
                 }
             }
         }
-    } else {
-        // Request pointer lock when not locked
-        canvas.requestPointerLock();
+    } else if (e.button === 0) {
+        // Request pointer lock when not locked. Mark this press so its click
+        // doesn't rotate a lens: pointerlockchange may fire before or after
+        // the click, so the flag must be set here rather than there.
+        justLocked = true;
+        // Newer browsers return a promise that rejects when lock is refused
+        // (e.g. requested too soon after exiting); stay usable unlocked.
+        canvas.requestPointerLock()?.catch?.(() => {});
         e.preventDefault();
     }
 }, true);
@@ -708,6 +752,11 @@ canvas.addEventListener('contextmenu', (e) => {
 
 // Handle mouse up to stop dragging and snap to grid
 document.addEventListener('mouseup', () => {
+    endDrag();
+});
+
+// Stop any active drag and snap the dragged row/column back onto the grid
+function endDrag() {
     if (draggedLens && dragDirection) {
         // Start smooth snap animation to nearest grid position
         let snapTargets;
@@ -731,7 +780,7 @@ document.addEventListener('mouseup', () => {
     dragAccumulatedX = 0;
     dragAccumulatedY = 0;
     dragStartPositions = [];
-});
+}
 
 // Ease-out cubic function
 function easeOutCubic(t) {
@@ -898,6 +947,22 @@ function calculateSnapColumnPositions(col) {
             finalY: targetY  // store the final wrapped position
         };
     });
+}
+
+// Jump an in-progress snap to its final grid positions. Must run before any
+// interaction that reads grid positions, otherwise half-snapped positions get
+// captured (and later overwritten by the snap's final step).
+function finishSnapAnimation() {
+    if (snapAnimationId === null) return;
+    cancelAnimationFrame(snapAnimationId);
+    for (const target of snapTargetPositions) {
+        target.lens.dst.x = target.finalX !== undefined ? target.finalX : target.targetX;
+        target.lens.dst.y = target.finalY !== undefined ? target.finalY : target.targetY;
+    }
+    isSnapping = false;
+    snapStartPositions = [];
+    snapTargetPositions = [];
+    snapAnimationId = null;
 }
 
 // Start smooth snap animation
