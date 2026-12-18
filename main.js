@@ -515,9 +515,12 @@ document.addEventListener('mousemove', (e) => {
 
         // Handle lens dragging while pointer locked
         if (draggedLens) {
-            // When dragging, always use movement deltas for grid logic.
-            dragAccumulatedX += e.movementX;
-            dragAccumulatedY += e.movementY;
+            // The visible cursor is the copy drawn inside the grabbed cell, so
+            // map the movement through that cell's rotation/flip: the row or
+            // column follows the direction the cursor appears to move.
+            const drag = lensToScreenDelta(draggedLens, e.movementX, e.movementY);
+            dragAccumulatedX += drag.x;
+            dragAccumulatedY += drag.y;
             
             // Determine direction if not yet set
             if (dragDirection === null) {
@@ -617,6 +620,20 @@ document.addEventListener('mousemove', (e) => {
         }
     }
 });
+
+// Map a movement in src space to how it appears inside the lens's dst cell.
+// Mirrors drawLensAt: scale(flipX, 1) * rotate(flipX < 0 ? -rotation : rotation).
+// Uses the lens's target orientation (rotation is always a multiple of 90).
+function lensToScreenDelta(lens, dx, dy) {
+    const flipX = lens.flipX < 0 ? -1 : 1;
+    const angle = ((flipX < 0 ? -lens.rotation : lens.rotation) * Math.PI) / 180;
+    const cos = Math.round(Math.cos(angle));
+    const sin = Math.round(Math.sin(angle));
+    return {
+        x: flipX * (dx * cos - dy * sin),
+        y: dx * sin + dy * cos
+    };
+}
 
 // Exit pointer lock on Escape
 document.addEventListener('keydown', (e) => {
